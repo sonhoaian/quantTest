@@ -14,36 +14,42 @@ load_dotenv()
 # Lấy giá trị biến APS
 aps_value = os.getenv('MY_API_KEY')
 
-
 client(apikey=aps_value)
 
+# ==========================================================
+# STRATEGY
+# ==========================================================
+#
+# position:
+#
+#   1  = BUY
+#   0  = HOLD
+#  -1  = SELL
+#
+#
+# holding:
+#
+#   1  = đang nắm giữ cổ phiếu
+#   0  = không nắm giữ
+#
+#
+# Triết lý:
+#
+# Trend Following + Breakout
+#
+# ==========================================================
 
 def gen_position(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    EMA + MACD + RSI + BB Width + Volume
-
-    position:
-        1  = BUY
-        0  = HOLD
-       -1  = SELL
-    """
 
     df = df.copy()
 
-    # =====================================================
-    # EMA TREND
-    # =====================================================
-    #
-    # EMA20 nằm trên EMA50
-    # và EMA20 đang dốc lên
-    #
-    # => Uptrend
-    #
-    # =====================================================
+    # ======================================================
+    # EMA TREND FILTER
+    # ======================================================
 
-    df["EMA20"] = (
+    df["EMA21"] = (
         df["Close"]
-        .ewm(span=20, adjust=False)
+        .ewm(span=21, adjust=False)
         .mean()
     )
 
@@ -53,64 +59,33 @@ def gen_position(df: pd.DataFrame) -> pd.DataFrame:
         .mean()
     )
 
-    # Độ dốc EMA20 trong 5 phiên gần nhất
+    # ------------------------------------------------------
+    # Độ dốc EMA21
+    #
+    # Không chỉ cần EMA21 > EMA50
+    # mà EMA21 còn phải đang đi lên.
+    # ------------------------------------------------------
 
-    df["EMA20_SLOPE"] = (
-        (df["EMA20"] - df["EMA20"].shift(5))
-        / df["EMA20"].shift(5)
+    df["EMA21_SLOPE"] = (
+        (df["EMA21"] - df["EMA21"].shift(5))
+        / df["EMA21"].shift(5)
     )
 
-    ema_signal = np.where(
-        (df["EMA20"] > df["EMA50"])
+    trend_up = (
+        (df["EMA21"] > df["EMA50"])
         &
-        (df["EMA20_SLOPE"] > 0.001),
-
-        1,
-
-        np.where(
-            (df["EMA20"] < df["EMA50"])
-            &
-            (df["EMA20_SLOPE"] < -0.001),
-
-            -1,
-
-            0
-        )
+        (df["EMA21_SLOPE"] > 0)
     )
 
-    # =====================================================
-    # MACD
-    # =====================================================
-
-    ema12 = (
-        df["Close"]
-        .ewm(span=12, adjust=False)
-        .mean()
+    trend_down = (
+        (df["EMA21"] < df["EMA50"])
+        &
+        (df["EMA21_SLOPE"] < 0)
     )
 
-    ema26 = (
-        df["Close"]
-        .ewm(span=26, adjust=False)
-        .mean()
-    )
-
-    df["MACD"] = ema12 - ema26
-
-    df["MACD_SIGNAL"] = (
-        df["MACD"]
-        .ewm(span=9, adjust=False)
-        .mean()
-    )
-
-    macd_signal = np.where(
-        df["MACD"] > df["MACD_SIGNAL"],
-        1,
-        -1
-    )
-
-    # =====================================================
+    # ======================================================
     # RSI
-    # =====================================================
+    # ======================================================
 
     delta = df["Close"].diff()
 
@@ -129,34 +104,9 @@ def gen_position(df: pd.DataFrame) -> pd.DataFrame:
         (100 / (1 + rs))
     )
 
-    # =====================================================
-    # BOLLINGER BAND
-    # =====================================================
-
-    bb_mid = (
-        df["Close"]
-        .rolling(20)
-        .mean()
-    )
-
-    bb_std = (
-        df["Close"]
-        .rolling(20)
-        .std()
-    )
-
-    df["BB_UPPER"] = bb_mid + 2 * bb_std
-
-    df["BB_LOWER"] = bb_mid - 2 * bb_std
-
-    df["BB_WIDTH"] = (
-        df["BB_UPPER"]
-        - df["BB_LOWER"]
-    ) / bb_mid
-
-    # =====================================================
+    # ======================================================
     # VOLUME
-    # =====================================================
+    # ======================================================
 
     df["VOL_MA20"] = (
         df["volume"]
@@ -164,114 +114,334 @@ def gen_position(df: pd.DataFrame) -> pd.DataFrame:
         .mean()
     )
 
-    volume_signal = np.where(
-        df["volume"] > 1.2 * df["VOL_MA20"],
-        1,
-        0
+    # ------------------------------------------------------
+    # Dòng tiền phải thực sự vào
+    # ------------------------------------------------------
+
+    volume_spike = (
+        df["volume"]
+        >
+        1.5 * df["VOL_MA20"]
     )
 
-    # =====================================================
-    # BB FILTER
-    # =====================================================
-    #
-    # BB quá hẹp
-    # => sideway
-    #
-    # Không thích giao dịch.
-    #
-    # =====================================================
+    # ======================================================
+    # BREAKOUT
+    # ======================================================
 
-    bb_good = (
-        df["BB_WIDTH"] > 0.08
+    # ------------------------------------------------------
+    # Đỉnh 20 phiên trước
+    #
+    # shift(1)
+    # tránh nhìn tương lai.
+    # ------------------------------------------------------
+
+    df["HHV20"] = (
+        df["High"]
+        .rolling(20)
+        .max()
+        .shift(1)
     )
 
-    # =====================================================
-    # SIGNAL
-    # =====================================================
+    breakout = (
+        df["Close"]
+        >
+        df["HHV20"]
+    )
+
+    # ======================================================
+    # ATR
+    # ======================================================
+
+    # ------------------------------------------------------
+    # ATR dùng để đánh giá độ biến động.
+    #
+    # Sau này có thể dùng cho stoploss.
+    # ------------------------------------------------------
+
+    tr1 = df["High"] - df["Low"]
+
+    tr2 = (
+        df["High"]
+        - df["Close"].shift(1)
+    ).abs()
+
+    tr3 = (
+        df["Low"]
+        - df["Close"].shift(1)
+    ).abs()
+
+    tr = pd.concat(
+        [tr1, tr2, tr3],
+        axis=1
+    ).max(axis=1)
+
+    df["ATR14"] = (
+        tr
+        .rolling(14)
+        .mean()
+    )
+
+    # ======================================================
+    # BUY SIGNAL
+    # ======================================================
+
+    buy_condition = (
+        trend_up
+        &
+        breakout
+        &
+        volume_spike
+        &
+        (df["RSI"] > 50)
+    )
+
+    # ======================================================
+    # SELL SIGNAL
+    # ======================================================
+
+    sell_condition = (
+
+        trend_down
+
+        |
+
+        (
+            (df["Close"] < df["EMA21"])
+            &
+            (df["RSI"] < 45)
+        )
+
+    )
+
+    # ======================================================
+    # POSITION
+    # ======================================================
 
     df["position"] = 0
 
-    # -----------------------------------------------------
-    # BUY
-    # -----------------------------------------------------
+    df.loc[
+        buy_condition,
+        "position"
+    ] = 1
 
-    buy_condition = (
-        (ema_signal == 1)
-        &
-        (macd_signal == 1)
-        &
-        (volume_signal == 1)
-        &
-        bb_good
-    )
+    df.loc[
+        sell_condition,
+        "position"
+    ] = -1
 
-    # -----------------------------------------------------
-    # SELL
-    # -----------------------------------------------------
+    # ======================================================
+    # STATE MACHINE
+    # ======================================================
+    #
+    # position:
+    #   tín hiệu
+    #
+    # holding:
+    #   trạng thái thực tế
+    #
+    # ======================================================
 
-    sell_condition = (
-        (ema_signal == -1)
-        &
-        (macd_signal == -1)
-    )
+    holding = 0
 
-    # -----------------------------------------------------
-    # RSI TRỌNG TÀI
-    # -----------------------------------------------------
+    holdings = []
 
-    conflict = (
-        ema_signal != macd_signal
-    )
+    for signal in df["position"]:
 
-    arbitration_buy = (
-        conflict
-        &
-        (df["RSI"] > 55)
-        &
-        (volume_signal == 1)
-        &
-        bb_good
-    )
+        if signal == 1:
+            holding = 1
 
-    arbitration_sell = (
-        conflict
-        &
-        (df["RSI"] < 45)
-    )
+        elif signal == -1:
+            holding = 0
 
-    df.loc[buy_condition, "position"] = 1
+        holdings.append(holding)
 
-    df.loc[sell_condition, "position"] = -1
-
-    df.loc[arbitration_buy, "position"] = 1
-
-    df.loc[arbitration_sell, "position"] = -1
+    df["holding"] = holdings
 
     return df
 
 
-# =========================================================
-# TEST
-# =========================================================
+# ==========================================================
+# BACKTEST
+# ==========================================================
+
+def backtest(
+    df: pd.DataFrame,
+    initial_capital: float = 100_000_000,
+    fee_rate: float = 0.0015,
+    tax_sell: float = 0.001
+):
+
+    df = df.copy()
+
+    # ======================================================
+    # RETURN
+    # ======================================================
+
+    df["ret"] = (
+        df["Close"]
+        .pct_change()
+    )
+
+    # ======================================================
+    # CHI PHÍ GIAO DỊCH
+    # ======================================================
+
+    cost = np.zeros(len(df))
+
+    buy_idx = (
+        df["position"] == 1
+    )
+
+    sell_idx = (
+        df["position"] == -1
+    )
+
+    cost[buy_idx] = fee_rate
+
+    cost[sell_idx] = (
+        fee_rate + tax_sell
+    )
+
+    df["cost"] = cost
+
+    # ======================================================
+    # STRATEGY RETURN
+    # ======================================================
+
+    df["strategy_ret"] = (
+
+        df["holding"]
+        .shift(1)
+        .fillna(0)
+
+        * df["ret"]
+
+        - df["cost"]
+
+    )
+
+    # ======================================================
+    # EQUITY CURVE
+    # ======================================================
+
+    df["equity"] = (
+
+        initial_capital
+
+        * (1 + df["strategy_ret"])
+        .cumprod()
+
+    )
+
+    return df
+
+
+# ==========================================================
+# PERFORMANCE REPORT
+# ==========================================================
+
+def performance_report(df):
+
+    total_return = (
+
+        df["equity"].iloc[-1]
+
+        / df["equity"].iloc[0]
+
+        - 1
+
+    )
+
+    years = len(df) / 252
+
+    cagr = (
+
+        df["equity"].iloc[-1]
+
+        / df["equity"].iloc[0]
+
+    ) ** (1 / years) - 1
+
+    rolling_max = (
+        df["equity"]
+        .cummax()
+    )
+
+    drawdown = (
+
+        df["equity"]
+        - rolling_max
+
+    ) / rolling_max
+
+    max_dd = drawdown.min()
+
+    sharpe = (
+
+        np.sqrt(252)
+
+        * df["strategy_ret"].mean()
+
+        / df["strategy_ret"].std()
+
+    )
+
+    trades = (
+        df["position"] != 0
+    ).sum()
+
+    print("=" * 60)
+
+    print(
+        f"Total Return : {total_return:.2%}"
+    )
+
+    print(
+        f"CAGR         : {cagr:.2%}"
+    )
+
+    print(
+        f"Max DD       : {max_dd:.2%}"
+    )
+
+    print(
+        f"Sharpe       : {sharpe:.2f}"
+    )
+
+    print(
+        f"Trades       : {trades}"
+    )
+
+    print("=" * 60)
+
+
+# ==========================================================
+# EXAMPLE
+# ==========================================================
 
 df = get_stock_hist(
-    "VIC",
-    "15m"
+    "FPT",
+    "1d"
 )
 
-df_pos = gen_position(df)
+df_signal = gen_position(df)
+
+df_bt = backtest(df_signal)
+
+performance_report(df_bt)
 
 print(
-    df_pos[
+    df_bt[
         [
             "Date",
             "Close",
-            "EMA20",
+            "EMA21",
             "EMA50",
-            "MACD",
             "RSI",
-            "BB_WIDTH",
-            "position"
+            "HHV20",
+            "holding",
+            "position",
+            "equity"
         ]
     ].tail(20)
 )
